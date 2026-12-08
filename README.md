@@ -63,19 +63,23 @@ Encoders and `ImageDecoder` are currently interface-only: support queries return
 
 ## Backend support
 
-`Codec` is a parsed enum with AV1/VP9/AVC/HEVC profile and color metadata.
+`Codec` covers all 13 registrations in the [W3C WebCodecs Codec Registry][registry]:
+
+- **Video (5)**: AV1 (`av01.*`), AVC (`avc1.*` / `avc3.*`), HEVC (`hvc1.*` / `hev1.*`), VP8 (`vp8`), VP9 (`vp09.*`)
+- **Audio (8)**: AAC (`mp4a.40.2` / `02` / `5` / `05` / `29` / `42`, `mp4a.67`), FLAC (`flac`), MP3 (`mp3` / `mp4a.69` / `mp4a.6B`), Opus (`opus`), Vorbis (`vorbis`), u-law (`ulaw`), A-law (`alaw`), Linear PCM (`pcm-u8` / `pcm-s16` / `pcm-s24` / `pcm-s32` / `pcm-f32`)
+
 Constructors accept `TryInto<Codec>`: either a registry string or a `Codec`
 value. Parsing uses `FromStr`/`TryFrom`, rejecting malformed or unsupported
 identifiers. Parsing success does not imply adapter support.
 
-| Backend | Current support |
-| --- | --- |
-| Software (`software`) | AV1 profiles 0/1/2, 8/10/12-bit planar output via `rav1d`; mono/stereo Opus via `hiraku-opus` |
-| macOS / iOS (`video-toolbox`) | AV1, VP9, AVC and HEVC VideoToolbox, subject to device capability (including P010 10-bit output) |
-| Windows (`media-foundation`) | AV1, VP8, VP9, AVC and HEVC hardware Media Foundation transforms (8-bit NV12) |
-| Android (`media-codec`) | AV1, VP8, VP9, AVC and HEVC MediaCodec byte-buffer output (8-bit) |
-| Linux (`vaapi`) | AV1 and VP9 VA-API through `cros-codecs` / `cros-libva` (8-bit NV12) |
-| Web (`wasm32`) | Configuration and chunks forwarded to browser WebCodecs; support depends on the browser |
+| Backend | Video support | Audio support |
+| --- | --- | --- |
+| Software (`software`) | AV1 profiles 0/1/2, 8/10/12-bit planar output via `rav1d` | Opus (mono/stereo, optional RFC 7845 `OpusHead` + `pre-skip` trimming) via `hiraku-opus` |
+| macOS / iOS (`video-toolbox`) | AV1 (with or without `av1C`), VP9, AVC, HEVC via VideoToolbox (8-bit NV12 & 10-bit P010 HDR) | AAC (raw `AudioSpecificConfig` & ADTS, LC/HE-AAC v1/v2/xHE-AAC/MPEG-2 LC), MP3, FLAC, u-law, A-law, Linear PCM via AudioToolbox |
+| Windows (`media-foundation`) | AV1, VP8, VP9, AVC, HEVC hardware MFTs (8-bit NV12 & 10-bit P010 HDR) | AAC (raw & ADTS), MP3, FLAC, u-law, A-law via Media Foundation MFTs; Linear PCM |
+| Android (`media-codec`) | AV1, VP8, VP9, AVC, HEVC hardware MediaCodec (8-bit I420/NV12 & 10-bit P010 HDR) | AAC (raw & ADTS), FLAC, MP3, Vorbis (Xiph extradata), u-law, A-law via MediaCodec; Linear PCM |
+| Linux (`vaapi`) | AV1, VP9, VP8, AVC, HEVC via VA-API (`cros-codecs` / `cros-libva`, 8-bit NV12) | Opus via software `hiraku-opus` |
+| Web (`wasm32`) | All 5 video registrations forwarded to browser WebCodecs | All 8 audio registrations forwarded to browser WebCodecs |
 
 Frames support `Planar16` (8/10/12-bit), `P010`, `I420Strided`, `I420Planar`,
 `Nv12Strided`, and `Rgba`, along with `YuvColorTransform` (including BT.2020
@@ -88,15 +92,18 @@ Default features are `["software", "hardware"]`:
 
 - `software`: enables the `rav1d` AV1 software decoder.
 - `hardware`: umbrella enabling `video-toolbox`, `media-foundation`, `media-codec`, and `vaapi` (target-gated).
-- `--no-default-features --features software`: software-only video decoding.
+- `--no-default-features --features software`: software-only decoding (AV1 + Opus).
 - `--no-default-features`: video decoding reports `Unsupported`; Opus audio decoding remains available.
 
-### AVC / HEVC input
+### Bitstream & `description` conventions
 
-AVC uses `avc1.PPCCLL` / `avc3.PPCCLL`; HEVC uses `hvc1` / `hev1` registry
-identifiers (`AvcCodec` / `HevcCodec`). Names such as `h264` and `h265` are
-rejected. A present `description` means an `avcC`/`hvcC` record with
-length-prefixed access units; absent `description` means Annex B.
+- **AVC / HEVC**: `avc1.PPCCLL` / `avc3.PPCCLL` and `hvc1` / `hev1` (`AvcCodec` / `HevcCodec`). Names such as `h264` and `h265` are rejected. Present `description` means `avcC`/`hvcC` + length-prefixed access units; absent `description` means Annex B.
+- **AV1**: low-overhead OBU temporal units; `description` (`av1C`) is optional per the WebCodecs AV1 registration (VideoToolbox synthesizes `av1C` from the first key chunk's `OBU_SEQUENCE_HEADER` when omitted).
+- **AAC**: present `description` means raw `AudioSpecificConfig` (`aac` framing, required for xHE-AAC `mp4a.40.42`); absent `description` means ADTS framing.
+- **FLAC**: requires `fLaC` + `STREAMINFO` metadata block in `description`.
+- **Vorbis**: requires Xiph 3-packet extradata (`identification` + `comments` + `setup`) in `description`.
+- **Opus**: optional RFC 7845 `OpusHead` in `description` (`pre-skip` priming samples are trimmed automatically).
+- **u-law / A-law / Linear PCM**: `description` must be omitted.
 
 ## Building and validation
 
@@ -122,3 +129,4 @@ dependencies listed in [`Cargo.toml`](Cargo.toml). No FFmpeg/`libavcodec`
 backend is included.
 
 [webcodecs]: https://www.w3.org/TR/2026/WD-webcodecs-20260827/
+[registry]: https://www.w3.org/TR/webcodecs-codec-registry/

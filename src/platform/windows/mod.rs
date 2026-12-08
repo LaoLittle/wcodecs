@@ -1,4 +1,6 @@
+mod audio;
 mod media_foundation;
+pub(super) use audio::WindowsAudioDecoder as AudioDecoder;
 use crate::{CodecError, EncodedChunk, VideoDecoderConfig, VideoFrame};
 use std::sync::atomic::AtomicBool;
 
@@ -10,14 +12,14 @@ pub(super) struct VideoDecoder(
 impl VideoDecoder {
     pub fn new(config: &VideoDecoderConfig) -> Result<Self, CodecError> {
         let nal = super::nal::NalInput::new(config)?;
-        if nal
+        let depth = nal
             .as_ref()
             .and_then(|n| n.bit_depth)
             .or(config.codec.bit_depth())
-            .is_some_and(|depth| depth > 8)
-        {
+            .unwrap_or(8);
+        if depth > 10 {
             return Err(CodecError::Unsupported(
-                "Media Foundation bridge currently negotiates 8-bit NV12 only".into(),
+                "Media Foundation bridge supports up to 10-bit P010 output".into(),
             ));
         }
         let subtype = match Some(config.codec.family()) {
@@ -28,7 +30,7 @@ impl VideoDecoder {
                 super::vp9::configuration(config)?;
                 windows::Win32::Media::MediaFoundation::MFVideoFormat_VP90
             }
-            Some("vp8") if config.codec == crate::Codec::Vp8 && config.description.is_none() => {
+            Some("vp8") if config.codec == crate::Codec::Vp8 => {
                 windows::Win32::Media::MediaFoundation::MFVideoFormat_VP80
             }
             _ => return Err(CodecError::Unsupported(config.codec.to_string())),
@@ -37,6 +39,7 @@ impl VideoDecoder {
             config.coded_width,
             config.coded_height,
             subtype,
+            depth,
         )
         .map(|decoder| Self(decoder, nal))
         .map_err(CodecError::Operation)

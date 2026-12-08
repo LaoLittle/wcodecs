@@ -185,21 +185,37 @@ impl Processor<VideoFrame> for VideoCodec {
         }
     }
 }
+enum AudioCodec {
+    Software(audio::Audio),
+    Platform(super::imp::AudioDecoder),
+}
+
 impl Configuration<AudioData> for AudioDecoderConfig {
     fn open(self) -> Result<Box<dyn Processor<AudioData>>, CodecError> {
-        Ok(Box::new(audio::Audio::new(self)?))
+        let codec = if self.codec == Codec::Opus {
+            audio::Audio::new(self).map(AudioCodec::Software)?
+        } else {
+            super::imp::AudioDecoder::new(&self).map(AudioCodec::Platform)?
+        };
+        Ok(Box::new(codec))
     }
 }
-impl Processor<AudioData> for audio::Audio {
+impl Processor<AudioData> for AudioCodec {
     fn decode(
         &mut self,
         chunk: EncodedChunk,
-        _: &AtomicBool,
+        cancelled: &AtomicBool,
     ) -> Result<Vec<AudioData>, CodecError> {
-        self.decode(chunk)
+        match self {
+            Self::Software(codec) => codec.decode(chunk),
+            Self::Platform(codec) => codec.decode(chunk, cancelled),
+        }
     }
-    fn flush(&mut self, _: &AtomicBool) -> Result<Vec<AudioData>, CodecError> {
-        self.flush()
+    fn flush(&mut self, cancelled: &AtomicBool) -> Result<Vec<AudioData>, CodecError> {
+        match self {
+            Self::Software(codec) => codec.flush(),
+            Self::Platform(codec) => codec.flush(cancelled),
+        }
     }
 }
 pub(crate) async fn video_config_supported(
@@ -210,7 +226,7 @@ pub(crate) async fn video_config_supported(
 pub(crate) async fn audio_config_supported(
     config: &AudioDecoderConfig,
 ) -> Result<bool, CodecError> {
-    Ok(audio::supports_audio(config))
+    Ok(audio::supports_audio(config) || super::imp::AudioDecoder::new(config).is_ok())
 }
 
 /// Selection happens before consuming input. Never retry another decoder after

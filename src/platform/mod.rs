@@ -12,11 +12,18 @@ cfg_select! {
             any(test,
                 all(target_vendor = "apple", feature = "video-toolbox"),
                 all(target_os = "windows", feature = "media-foundation"),
-                all(target_os = "android", feature = "media-codec")) => { mod nal; },
+                all(target_os = "android", feature = "media-codec"),
+                all(target_os = "linux", feature = "vaapi")) => { mod nal; },
             _ => {}
         }
-        #[cfg(any(test, feature = "video-toolbox", feature = "media-foundation", feature = "media-codec", feature = "vaapi"))]
+        #[cfg(any(
+            all(target_vendor = "apple", feature = "video-toolbox"),
+            all(target_os = "windows", feature = "media-foundation"),
+            all(target_os = "android", feature = "media-codec"),
+            all(target_os = "linux", feature = "vaapi"),
+        ))]
         mod vp9;
+        mod audio_extradata;
         mod audio;
         mod software;
         mod native;

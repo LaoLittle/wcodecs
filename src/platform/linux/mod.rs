@@ -1,8 +1,10 @@
-//! Direct VA-API AV1 decode, confined to the existing codec worker.
+//! Direct VA-API video decode (AV1, VP9, VP8, AVC/H.264, HEVC/H.265),
+//! confined to the existing codec worker.
 mod stream;
 use super::frame::{Plane, planar_frame};
 use crate::{
-    CodecError, EncodedChunk, TransferFunction, VideoDecoderConfig, VideoFrame, YuvColorTransform,
+    AudioData, AudioDecoderConfig, ChunkType, Codec, CodecError, EncodedChunk, TransferFunction,
+    VideoDecoderConfig, VideoFrame, YuvColorTransform,
 };
 pub(super) use VaapiDecoder as VideoDecoder;
 use cros_codecs::{
@@ -12,7 +14,7 @@ use cros_codecs::{
         BlockingMode, DecodedHandle, DecoderEvent, StreamInfo,
         stateless::{
             DecodeError, DynStatelessVideoDecoder, StatelessDecoder, StatelessVideoDecoder,
-            av1::Av1, vp9::Vp9,
+            av1::Av1, h264::H264, h265::H265, vp8::Vp8, vp9::Vp9,
         },
     },
     video_frame::{
@@ -30,6 +32,36 @@ use std::{
     },
 };
 
+pub(super) enum AudioDecoder {}
+
+impl AudioDecoder {
+    pub fn new(config: &AudioDecoderConfig) -> Result<Self, CodecError> {
+        Err(CodecError::Unsupported(format!(
+            "Linux VA-API backend does not provide a platform audio decoder for {}",
+            config.codec
+        )))
+    }
+    pub fn decode(
+        &mut self,
+        _: EncodedChunk,
+        _: &AtomicBool,
+    ) -> Result<Vec<AudioData>, CodecError> {
+        match *self {}
+    }
+    pub fn flush(&mut self, _: &AtomicBool) -> Result<Vec<AudioData>, CodecError> {
+        match *self {}
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VaapiCodecKind {
+    Av1,
+    Vp9,
+    Vp8,
+    Avc,
+    Hevc,
+}
+
 type Surface = PooledVideoFrame<GbmVideoFrame>;
 pub(super) struct VaapiDecoder {
     decoder: DynStatelessVideoDecoder<Surface>,
@@ -37,9 +69,10 @@ pub(super) struct VaapiDecoder {
     pool: Option<FramePool<GbmVideoFrame>>,
     parser: Parser,
     configuration: Vec<u8>,
+    nal: Option<super::nal::NalInput>,
     color: Option<(YuvColorTransform, TransferFunction)>,
     pending_color: Option<(YuvColorTransform, TransferFunction)>,
-    vp9: bool,
+    kind: VaapiCodecKind,
 }
 fn error(value: impl std::fmt::Display) -> CodecError {
     CodecError::Operation(format!("VA-API: {value}"))
@@ -54,17 +87,29 @@ fn cancelled(flag: &AtomicBool) -> Result<(), CodecError> {
 
 impl VaapiDecoder {
     pub fn new(config: &VideoDecoderConfig) -> Result<Self, CodecError> {
-        if config.codec.bit_depth().is_some_and(|depth| depth > 8) {
+        let nal = super::nal::NalInput::new(config)?;
+        let depth = nal
+            .as_ref()
+            .and_then(|n| n.bit_depth)
+            .or(config.codec.bit_depth())
+            .unwrap_or(8);
+        if depth > 8 {
             return Err(CodecError::Unsupported(
                 "VA-API bridge currently negotiates 8-bit NV12 only".into(),
             ));
         }
-        let configuration = match Some(config.codec.family()) {
-            Some("av01") => stream::configuration_obus(config.description.as_deref())?,
-            Some("vp09") => {
+        let (kind, configuration) = match &config.codec {
+            Codec::Av1(_) => (
+                VaapiCodecKind::Av1,
+                stream::configuration_obus(config.description.as_deref())?,
+            ),
+            Codec::Vp9(_) => {
                 super::vp9::configuration(config)?;
-                Vec::new()
+                (VaapiCodecKind::Vp9, Vec::new())
             }
+            Codec::Vp8 => (VaapiCodecKind::Vp8, Vec::new()),
+            Codec::Avc(_) => (VaapiCodecKind::Avc, Vec::new()),
+            Codec::Hevc(_) => (VaapiCodecKind::Hevc, Vec::new()),
             _ => {
                 return Err(CodecError::Unsupported(format!(
                     "VA-API adapter: {}",
@@ -85,38 +130,59 @@ impl VaapiDecoder {
         paths.sort();
         let mut failures = Vec::new();
         for path in paths {
-            match Self::open_device(&path, configuration.clone(), config) {
-                Ok(decoder) => return Ok(decoder),
+            match Self::open_device(&path, kind, configuration.clone(), config) {
+                Ok(mut decoder) => {
+                    decoder.nal = nal;
+                    return Ok(decoder);
+                }
                 Err(e) => failures.push(format!("{}: {e}", path.display())),
             }
         }
         Err(error(format!(
-            "no usable AV1 render device: {}",
+            "no usable VA-API render device for {}: {}",
+            config.codec,
             failures.join("; ")
         )))
     }
     fn open_device(
         path: &Path,
+        kind: VaapiCodecKind,
         configuration: Vec<u8>,
         config: &VideoDecoderConfig,
     ) -> Result<Self, CodecError> {
         let display = cros_libva::Display::open_drm_display(path).map_err(error)?;
-        let vp9 = matches!(config.codec, crate::Codec::Vp9(_));
-        let profile = if vp9 {
-            cros_libva::VAProfile::VAProfileVP9Profile0
-        } else {
-            cros_libva::VAProfile::VAProfileAV1Profile0
+        let required_profiles: &[cros_libva::VAProfile::Type] = match (&config.codec, kind) {
+            (_, VaapiCodecKind::Av1) => &[cros_libva::VAProfile::VAProfileAV1Profile0],
+            (_, VaapiCodecKind::Vp9) => &[cros_libva::VAProfile::VAProfileVP9Profile0],
+            (_, VaapiCodecKind::Vp8) => &[cros_libva::VAProfile::VAProfileVP8Version0_3],
+            (Codec::Avc(avc), VaapiCodecKind::Avc) => match avc.profile {
+                66 => &[
+                    cros_libva::VAProfile::VAProfileH264ConstrainedBaseline,
+                    cros_libva::VAProfile::VAProfileH264Main,
+                    cros_libva::VAProfile::VAProfileH264High,
+                ],
+                77 => &[
+                    cros_libva::VAProfile::VAProfileH264Main,
+                    cros_libva::VAProfile::VAProfileH264High,
+                ],
+                _ => &[cros_libva::VAProfile::VAProfileH264High],
+            },
+            (_, VaapiCodecKind::Hevc) => &[cros_libva::VAProfile::VAProfileHEVCMain],
+            _ => unreachable!(),
         };
-        if !display
-            .query_config_profiles()
-            .map_err(error)?
-            .contains(&profile)
-            || !display
-                .query_config_entrypoints(profile)
-                .map_err(error)?
-                .contains(&cros_libva::VAEntrypoint::VAEntrypointVLD)
-        {
-            return Err(error("driver does not support AV1 Profile 0 decode"));
+        let available = display.query_config_profiles().map_err(error)?;
+        let has_vld = required_profiles.iter().any(|&profile| {
+            available.contains(&profile)
+                && display
+                    .query_config_entrypoints(profile)
+                    .map(|eps| eps.contains(&cros_libva::VAEntrypoint::VAEntrypointVLD))
+                    .unwrap_or(false)
+        });
+        if !has_vld {
+            return Err(error(format!(
+                "driver does not support {} VLD decode",
+                config.codec
+            )));
         }
         let device = GbmDevice::open(path).map_err(error)?;
         // Some desktop GBM implementations do not support the allocation flags
@@ -136,35 +202,62 @@ impl VaapiDecoder {
             )
             .map_err(error)?;
         let _surface = probe.to_native_handle(&display).map_err(error)?;
-        let decoder = if vp9 {
-            StatelessDecoder::<Vp9, _>::new_vaapi(display, BlockingMode::Blocking)
-                .map_err(error)?
-                .into_trait_object()
-        } else {
-            StatelessDecoder::<Av1, _>::new_vaapi(display, BlockingMode::Blocking)
-                .map_err(error)?
-                .into_trait_object()
+        let decoder = match kind {
+            VaapiCodecKind::Av1 => {
+                StatelessDecoder::<Av1, _>::new_vaapi(display, BlockingMode::Blocking)
+                    .map_err(error)?
+                    .into_trait_object()
+            }
+            VaapiCodecKind::Vp9 => {
+                StatelessDecoder::<Vp9, _>::new_vaapi(display, BlockingMode::Blocking)
+                    .map_err(error)?
+                    .into_trait_object()
+            }
+            VaapiCodecKind::Vp8 => {
+                StatelessDecoder::<Vp8, _>::new_vaapi(display, BlockingMode::Blocking)
+                    .map_err(error)?
+                    .into_trait_object()
+            }
+            VaapiCodecKind::Avc => {
+                StatelessDecoder::<H264, _>::new_vaapi(display, BlockingMode::Blocking)
+                    .map_err(error)?
+                    .into_trait_object()
+            }
+            VaapiCodecKind::Hevc => {
+                StatelessDecoder::<H265, _>::new_vaapi(display, BlockingMode::Blocking)
+                    .map_err(error)?
+                    .into_trait_object()
+            }
         };
-        let vp9_color = if vp9 {
-            let record = super::vp9::configuration(config)?;
-            let (kr, kb) = match record[9] {
-                5 | 6 => (0.299, 0.114),
-                9 => (0.2627, 0.0593),
-                _ => (0.2126, 0.0722),
-            };
-            let transfer = match record[8] {
-                4 => TransferFunction::Gamma22,
-                5 => TransferFunction::Gamma28,
-                8 => TransferFunction::Linear,
-                13 => TransferFunction::Srgb,
-                _ => TransferFunction::Bt1886,
-            };
-            Some((
-                YuvColorTransform::from_luma_coefficients(kr, kb, record[6] & 1 == 0),
-                transfer,
-            ))
-        } else {
-            None
+        let initial_color = match kind {
+            VaapiCodecKind::Vp9 => {
+                let record = super::vp9::configuration(config)?;
+                let (kr, kb) = match record[9] {
+                    5 | 6 => (0.299, 0.114),
+                    9 => (0.2627, 0.0593),
+                    _ => (0.2126, 0.0722),
+                };
+                let transfer = match record[8] {
+                    4 => TransferFunction::Gamma22,
+                    5 => TransferFunction::Gamma28,
+                    8 => TransferFunction::Linear,
+                    13 => TransferFunction::Srgb,
+                    _ => TransferFunction::Bt1886,
+                };
+                Some((
+                    YuvColorTransform::from_luma_coefficients(kr, kb, record[6] & 1 == 0),
+                    transfer,
+                ))
+            }
+            VaapiCodecKind::Vp8 => Some((
+                YuvColorTransform::from_luma_coefficients(0.299, 0.114, true),
+                TransferFunction::Bt1886,
+            )),
+            VaapiCodecKind::Avc | VaapiCodecKind::Hevc => Some((
+                YuvColorTransform::from_luma_coefficients(0.2126, 0.0722, true),
+                TransferFunction::Bt1886,
+            )),
+            VaapiCodecKind::Av1 => None,
         };
         Ok(Self {
             decoder,
@@ -172,9 +265,10 @@ impl VaapiDecoder {
             pool: None,
             parser: Parser::default(),
             configuration,
-            color: vp9_color,
+            nal: None,
+            color: initial_color,
             pending_color: None,
-            vp9,
+            kind,
         })
     }
     pub fn decode(
@@ -187,7 +281,11 @@ impl VaapiDecoder {
             let configuration = std::mem::take(&mut self.configuration);
             self.feed(&configuration, chunk.timestamp, cancel, &mut frames)?;
         }
-        self.feed(&chunk.data, chunk.timestamp, cancel, &mut frames)?;
+        let bytes = match &self.nal {
+            Some(nal) => nal.annex_b(&chunk.data, chunk.kind == ChunkType::Key)?,
+            None => std::borrow::Cow::Borrowed(chunk.data.as_ref()),
+        };
+        self.feed(&bytes, chunk.timestamp, cancel, &mut frames)?;
         Ok(frames)
     }
     fn feed(
@@ -199,9 +297,10 @@ impl VaapiDecoder {
     ) -> Result<(), CodecError> {
         while !input.is_empty() {
             cancelled(cancel)?;
-            // VP9 chunks already contain complete frames/superframes; its
-            // stateless decoder parses the headers instead of the AV1 parser.
-            let count = if self.vp9 {
+            // Only AV1 requires OBU pre-parsing for sequence header color
+            // extraction; VP8/VP9/AVC/HEVC chunks are consumed directly by
+            // cros-codecs in the inner decode loop.
+            let count = if self.kind != VaapiCodecKind::Av1 {
                 input.len()
             } else {
                 match self.parser.read_obu(input).map_err(error)? {

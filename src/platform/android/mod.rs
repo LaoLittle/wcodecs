@@ -1,9 +1,11 @@
 //! NDK MediaCodec byte-buffer decoding. Driver buffers are released on the
 //! worker thread after copying; neither JNI nor a rendering surface is needed.
 use super::frame::{Plane, planar_frame};
+mod audio;
 mod color;
 use crate::*;
 pub(super) use MediaCodecDecoder as VideoDecoder;
+pub(super) use audio::MediaCodecAudioDecoder as AudioDecoder;
 use ndk::media::{
     media_codec::{
         DequeuedInputBufferResult as Input, DequeuedOutputBufferInfoResult as Output, MediaCodec,
@@ -42,14 +44,14 @@ impl Drop for MediaCodecDecoder {
 impl MediaCodecDecoder {
     pub fn new(config: &VideoDecoderConfig) -> Result<Self, CodecError> {
         let nal = super::nal::NalInput::new(config)?;
-        if nal
+        let depth = nal
             .as_ref()
             .and_then(|n| n.bit_depth)
             .or(config.codec.bit_depth())
-            .is_some_and(|depth| depth > 8)
-        {
+            .unwrap_or(8);
+        if depth > 10 {
             return Err(CodecError::Unsupported(
-                "MediaCodec bridge currently negotiates 8-bit output only".into(),
+                "MediaCodec bridge supports up to 10-bit output".into(),
             ));
         }
         let mime = match Some(config.codec.family()) {
@@ -60,15 +62,13 @@ impl MediaCodecDecoder {
                 super::vp9::configuration(config)?;
                 "video/x-vnd.on2.vp9"
             }
-            Some("vp8") if config.codec == crate::Codec::Vp8 && config.description.is_none() => {
-                "video/x-vnd.on2.vp8"
-            }
+            Some("vp8") if config.codec == crate::Codec::Vp8 => "video/x-vnd.on2.vp8",
             _ => return Err(CodecError::Unsupported(config.codec.to_string())),
         };
         let codec = MediaCodec::from_decoder_type(mime)
             .ok_or_else(|| error(format!("no MediaCodec decoder for {mime}")))?;
         // Do not silently introduce Android's VP8/VP9 software decoders into
-        // the hardware adapter. Hiraku's software adapter remains AV1-only.
+        // the hardware adapter. Software decoding remains AV1-only.
         let name = codec.name().map_err(error)?;
         if name.starts_with("c2.android.") || name.starts_with("OMX.google.") {
             return Err(CodecError::Unsupported(format!(
@@ -79,8 +79,9 @@ impl MediaCodecDecoder {
         format.set_str("mime", mime);
         format.set_i32("width", i32::try_from(config.coded_width).map_err(error)?);
         format.set_i32("height", i32::try_from(config.coded_height).map_err(error)?);
-        // Explicit linear I420. Never reinterpret flexible/tiled vendor formats.
-        format.set_i32("color-format", 19);
+        // Explicit linear I420 (8-bit) or P010 (10-bit). Never reinterpret
+        // opaque/tiled vendor formats.
+        format.set_i32("color-format", if depth > 8 { 54 } else { 19 });
         if config.optimize_for_latency {
             format.set_i32("low-latency", 1);
         }
@@ -271,12 +272,104 @@ fn copy_output(
     }
     let w = right - left + 1;
     let h = bottom - top + 1;
-    let nv12 = match format.i32("color-format") {
+    let color_format = format.i32("color-format");
+    if color_format == Some(54) {
+        // COLOR_FormatYUVP010: 10-bit little-endian semi-planar Y + interleaved UV
+        // (2 bytes per sample, significant bits in bits 15..6).
+        let min_row_bytes = width.checked_mul(2).ok_or_else(|| error("plane overflow"))?;
+        let row_stride = if stride >= min_row_bytes {
+            stride
+        } else if stride >= width
+            && bytes.len()
+                >= stride
+                    .saturating_mul(2)
+                    .saturating_mul(slice_height)
+                    .saturating_mul(3)
+                    / 2
+        {
+            stride.checked_mul(2).ok_or_else(|| error("plane overflow"))?
+        } else {
+            return Err(error("unsupported P010 row stride"));
+        };
+        let dst_row_bytes = w.checked_mul(2).ok_or_else(|| error("plane overflow"))?;
+        let uv_h = h.div_ceil(2);
+        let y_bytes = dst_row_bytes
+            .checked_mul(h)
+            .ok_or_else(|| error("plane overflow"))?;
+        let uv_bytes = dst_row_bytes
+            .checked_mul(uv_h)
+            .ok_or_else(|| error("plane overflow"))?;
+        let mut packed = Vec::with_capacity(
+            y_bytes
+                .checked_add(uv_bytes)
+                .ok_or_else(|| error("plane overflow"))?,
+        );
+        let src_y_size = row_stride
+            .checked_mul(slice_height)
+            .ok_or_else(|| error("plane overflow"))?;
+        let left_bytes = left.checked_mul(2).ok_or_else(|| error("plane overflow"))?;
+        for row in 0..h {
+            let start = (top + row)
+                .checked_mul(row_stride)
+                .and_then(|n| n.checked_add(left_bytes))
+                .ok_or_else(|| error("plane overflow"))?;
+            let end = start
+                .checked_add(dst_row_bytes)
+                .ok_or_else(|| error("plane overflow"))?;
+            packed.extend_from_slice(
+                bytes
+                    .get(start..end)
+                    .ok_or_else(|| error("P010 luma outside output buffer"))?,
+            );
+        }
+        for row in 0..uv_h {
+            let start = src_y_size
+                .checked_add(
+                    (top / 2 + row)
+                        .checked_mul(row_stride)
+                        .ok_or_else(|| error("plane overflow"))?,
+                )
+                .and_then(|n| n.checked_add(left_bytes))
+                .ok_or_else(|| error("plane overflow"))?;
+            let end = start
+                .checked_add(dst_row_bytes)
+                .ok_or_else(|| error("plane overflow"))?;
+            packed.extend_from_slice(
+                bytes
+                    .get(start..end)
+                    .ok_or_else(|| error("P010 chroma outside output buffer"))?,
+            );
+        }
+        let (transform, transfer) = color::resolve(
+            format.i32("color-standard"),
+            format.i32("color-transfer"),
+            format.i32("color-range"),
+            codec,
+            10,
+        )?;
+        let y_stride_u32 = u32::try_from(dst_row_bytes).map_err(error)?;
+        return Ok(VideoFrame {
+            timestamp,
+            width: w as u32,
+            height: h as u32,
+            chroma_width: (w as u32).div_ceil(2),
+            chroma_height: uv_h as u32,
+            color_transform: transform,
+            transfer,
+            pixels: VideoPixels::P010 {
+                planes: std::sync::Arc::from(packed),
+                uv_offset: y_bytes,
+                y_stride: y_stride_u32,
+                uv_stride: y_stride_u32,
+            },
+        });
+    }
+    let nv12 = match color_format {
         Some(19) => false,
         Some(21) => true,
         other => {
             return Err(error(format!(
-                "unsupported output color format {other:?}; expected linear I420/NV12"
+                "unsupported output color format {other:?}; expected linear I420/NV12/P010"
             )));
         }
     };
@@ -314,6 +407,7 @@ fn copy_output(
         format.i32("color-transfer"),
         format.i32("color-range"),
         codec,
+        8,
     )?;
     planar_frame(
         timestamp,

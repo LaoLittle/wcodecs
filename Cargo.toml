@@ -34,6 +34,7 @@ features = [
     "HtmlCanvasElement",
     "ImageData",
     "PlaneLayout",
+    "VideoColorPrimaries",
     "VideoColorSpace",
     "VideoFrame",
     "VideoFrameCopyToOptions",
