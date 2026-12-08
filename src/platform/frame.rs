@@ -1,3 +1,5 @@
+//! Checked copying at the driver-owned frame boundary. No borrowed driver
+//! memory escapes the codec worker; output remains valid after buffer release.
 use crate::{CodecError, TransferFunction, VideoFrame, VideoPixels, YuvColorTransform};
 
 pub(super) struct Plane<'a> {
@@ -75,7 +77,6 @@ pub(super) fn planar_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    
     #[test]
     fn padded_rows_and_interleaved_chroma() {
         let bytes = [1, 9, 2, 9, 0, 0, 3, 9, 4];
@@ -105,7 +106,6 @@ mod tests {
             .is_err()
         );
     }
-    
     #[test]
     fn rejects_invalid_geometry_and_overflow() {
         for (stride, pixel_stride, w, h) in [
@@ -128,7 +128,6 @@ mod tests {
             );
         }
     }
-    
     #[test]
     fn odd_size_frame_uses_ceil_chroma_dimensions() {
         let frame = planar_frame(

@@ -9,13 +9,21 @@ use crate::{TransferFunction, VideoFrame, VideoPixels, YuvColorTransform};
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
     fn VTIsHardwareDecodeSupported(codec_type: OSType) -> bool;
+    #[cfg(target_os = "macos")]
+    fn VTRegisterSupplementalVideoDecoderIfAvailable(codec_type: OSType);
 }
 
-pub(in crate::platform) fn av1_hardware_decode_supported() -> bool {
-    unsafe { VTIsHardwareDecodeSupported(K_CM_VIDEO_CODEC_TYPE_AV1) }
+pub(in crate::platform) fn hardware_decode_supported(codec_type: OSType) -> bool {
+    let supported = unsafe { VTIsHardwareDecodeSupported(codec_type) };
+    #[cfg(target_os = "macos")]
+    if supported && codec_type == u32::from_be_bytes(*b"vp09") {
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| unsafe { VTRegisterSupplementalVideoDecoderIfAvailable(codec_type) });
+    }
+    supported
 }
 
-/// Synchronous VideoToolbox AV1 decoder.
+/// Synchronous VideoToolbox video decoder.
 ///
 /// All CoreFoundation/CoreMedia/CoreVideo/VideoToolbox references are private to this module.
 /// `decode` and `finish` return owned `VideoFrame`s.
@@ -26,12 +34,63 @@ pub(in crate::platform) struct VideoToolboxDecoder {
 }
 
 impl VideoToolboxDecoder {
-    pub(in crate::platform) fn new(width: u32, height: u32, av1c: &[u8]) -> Result<Self, String> {
-        let format_description = create_av1_format_description(width, height, av1c)?;
+    pub(in crate::platform) fn new(
+        width: u32,
+        height: u32,
+        codec_type: OSType,
+        atom: &str,
+        description: &[u8],
+        depth: u8,
+    ) -> Result<Self, String> {
+        let format_description =
+            create_format_description(width, height, codec_type, atom, description)?;
+        Self::from_format(format_description, depth)
+    }
+
+    pub(in crate::platform) fn from_parameter_sets(
+        hevc: bool,
+        sets: &[Vec<u8>],
+        depth: u8,
+    ) -> Result<Self, String> {
+        let pointers: Vec<_> = sets.iter().map(|v| v.as_ptr()).collect();
+        let sizes: Vec<_> = sets.iter().map(Vec::len).collect();
+        let mut format = ptr::null_mut();
+        let status = unsafe {
+            if hevc {
+                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    kCFAllocatorDefault,
+                    sets.len(),
+                    pointers.as_ptr(),
+                    sizes.as_ptr(),
+                    4,
+                    ptr::null(),
+                    &mut format,
+                )
+            } else {
+                CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    kCFAllocatorDefault,
+                    sets.len(),
+                    pointers.as_ptr(),
+                    sizes.as_ptr(),
+                    4,
+                    &mut format,
+                )
+            }
+        };
+        if status != 0 || format.is_null() {
+            return Err(format!("CoreMedia parameter-set format failed: {status}"));
+        }
+        Self::from_format(format, depth)
+    }
+
+    fn from_format(
+        format_description: CMVideoFormatDescriptionRef,
+        depth: u8,
+    ) -> Result<Self, String> {
         let mut callback_context = Box::new(CallbackContext::default());
         let callback_ref_con = (&mut *callback_context as *mut CallbackContext).cast();
 
-        let result = create_decoder(format_description, callback_ref_con);
+        let result = create_decoder(format_description, callback_ref_con, depth);
         let session = match result {
             Ok(value) => value,
             Err(error) => {
@@ -47,7 +106,7 @@ impl VideoToolboxDecoder {
         })
     }
 
-    /// Submit one compressed AV1 sample.
+    /// Submit one compressed video sample.
     ///
     /// A vector is returned rather than a single frame because VideoToolbox is allowed to emit more
     /// than one output callback while processing a sample. With the current synchronous/low-latency
@@ -111,21 +170,30 @@ impl Drop for VideoToolboxDecoder {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputPixelFormat {
+    P010,
+    P010Full,
     Nv12,
+    Nv12Full,
     I420,
 }
 
 impl OutputPixelFormat {
     const fn ostype(self) -> OSType {
         match self {
+            Self::P010 => u32::from_be_bytes(*b"x420"),
+            Self::P010Full => u32::from_be_bytes(*b"xf20"),
             Self::Nv12 => K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_VIDEO_RANGE,
+            Self::Nv12Full => K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_FULL_RANGE,
             Self::I420 => K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_PLANAR,
         }
     }
 
     const fn name(self) -> &'static str {
         match self {
+            Self::P010 => "P010 / x420",
+            Self::P010Full => "P010 / xf20",
             Self::Nv12 => "NV12 / 420v",
+            Self::Nv12Full => "NV12 / 420f",
             Self::I420 => "I420 / y420",
         }
     }
@@ -204,7 +272,12 @@ unsafe fn copy_pixel_buffer(
     let plane_count = unsafe { CVPixelBufferGetPlaneCount(pixel_buffer) };
     let timestamp = cm_time_to_timestamp(presentation_time_stamp)?;
 
+    let wide = pixel_format == u32::from_be_bytes(*b"x420")
+        || pixel_format == u32::from_be_bytes(*b"xf20");
     let limited_range = match pixel_format {
+        value if value == u32::from_be_bytes(*b"x420") => true,
+        value if value == u32::from_be_bytes(*b"xf20") => false,
+        K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_FULL_RANGE => false,
         K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_VIDEO_RANGE
         | K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_PLANAR => true,
         _ => {
@@ -217,7 +290,20 @@ unsafe fn copy_pixel_buffer(
 
     let (kr, kb) = unsafe { pixel_buffer_luma_coefficients(pixel_buffer) }?;
     let transfer = unsafe { pixel_buffer_transfer(pixel_buffer) }?;
-    let color_transform = YuvColorTransform::from_luma_coefficients(kr, kb, limited_range);
+    let primaries = unsafe { copy_attachment(pixel_buffer, kCVImageBufferColorPrimariesKey) };
+    let bt2020 = primaries.is_some_and(
+        |value| unsafe { CFEqual(value, kCVImageBufferColorPrimaries_ITU_R_2020) } != 0,
+    );
+    if let Some(value) = primaries {
+        unsafe { cf_release(value) };
+    }
+    let color_transform = YuvColorTransform::from_luma_coefficients_depth(
+        kr,
+        kb,
+        limited_range,
+        if wide { 10 } else { 8 },
+    )
+    .with_bt2020_primaries(bt2020);
 
     check_cv_return(
         unsafe { CVPixelBufferLockBaseAddress(pixel_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) },
@@ -225,7 +311,36 @@ unsafe fn copy_pixel_buffer(
     )?;
 
     let result = match pixel_format {
-        K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_VIDEO_RANGE => unsafe {
+        _ if wide => unsafe {
+            copy_nv12(
+                pixel_buffer,
+                timestamp,
+                width,
+                height,
+                color_transform,
+                transfer,
+                plane_count,
+            )
+            .map(|mut frame| {
+                if let VideoPixels::Nv12Strided {
+                    planes,
+                    uv_offset,
+                    y_stride,
+                    uv_stride,
+                } = frame.pixels
+                {
+                    frame.pixels = VideoPixels::P010 {
+                        planes,
+                        uv_offset,
+                        y_stride,
+                        uv_stride,
+                    };
+                }
+                frame
+            })
+        },
+        K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_VIDEO_RANGE
+        | K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_FULL_RANGE => unsafe {
             copy_nv12(
                 pixel_buffer,
                 timestamp,
@@ -448,14 +563,14 @@ unsafe fn pixel_buffer_transfer(
     let result = if unsafe { CFEqual(value, kCVImageBufferTransferFunction_sRGB) } != 0 {
         Ok(TransferFunction::Srgb)
     } else if unsafe { CFEqual(value, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) } != 0 {
-        Err("unsupported VideoToolbox transfer function: SMPTE ST 2084 PQ (HDR tone mapping is not implemented)".into())
+        Ok(TransferFunction::Pq)
     } else if unsafe { CFEqual(value, kCVImageBufferTransferFunction_ITU_R_2100_HLG) } != 0 {
-        Err("unsupported VideoToolbox transfer function: ITU-R BT.2100 HLG (HDR tone mapping is not implemented)".into())
+        Ok(TransferFunction::Hlg)
     } else if unsafe { CFEqual(value, kCVImageBufferTransferFunction_SMPTE_ST_428_1) } != 0 {
         Err("unsupported VideoToolbox transfer function: SMPTE ST 428-1 (HDR/log transfer is not implemented)".into())
     } else {
         // ITU-R 709/2020, SMPTE 240M, unspecified, and other SDR video curves follow the
-        // the BT.1886 display transfer.
+        // existing Hiraku native-backend policy and use the BT.1886 display transfer.
         Ok(TransferFunction::Bt1886)
     };
 
@@ -472,7 +587,22 @@ unsafe fn copy_attachment(pixel_buffer: CVPixelBufferRef, key: CFStringRef) -> O
 fn create_decoder(
     format_description: CMVideoFormatDescriptionRef,
     callback_ref_con: *mut c_void,
+    depth: u8,
 ) -> Result<VTDecompressionSessionRef, String> {
+    if depth > 8 {
+        return create_hardware_decoder_session(
+            format_description,
+            Some(OutputPixelFormat::P010Full),
+            callback_ref_con,
+        )
+        .or_else(|_| {
+            create_hardware_decoder_session(
+                format_description,
+                Some(OutputPixelFormat::P010),
+                callback_ref_con,
+            )
+        });
+    }
     let probe = create_hardware_decoder_session(format_description, None, callback_ref_con)?;
     let performance_order = copy_performance_ordered_pixel_formats(probe);
     unsafe {
@@ -481,7 +611,7 @@ fn create_decoder(
     }
 
     if let Some(formats) = performance_order {
-        if let Some(selected) = formats.iter().copied().find_map(output_pixel_format) {
+        if let Some(selected) = formats.iter().copied().find_map(hiraku_pixel_format) {
             let session = create_hardware_decoder_session(
                 format_description,
                 Some(selected),
@@ -496,15 +626,20 @@ fn create_decoder(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(format!(
-            "VideoToolbox hardware AV1 decoder exposes no compatible output format; performance list: [{listed}]"
+            "VideoToolbox hardware video decoder exposes no Hiraku-compatible output format; performance list: [{listed}]"
         ));
     }
 
     // The performance list is optional. In its absence there is no API-provided speed ordering.
-    // Probe the conventional Apple fast path first, then planar I420. Keep the first successful
+    // Prefer full-range NV12 to avoid reducing coverage precision in packed-alpha
+    // videos, then try video-range NV12 and planar I420. Keep the first successful
     // session rather than destroying it and creating a third session.
     let mut errors = Vec::new();
-    for candidate in [OutputPixelFormat::Nv12, OutputPixelFormat::I420] {
+    for candidate in [
+        OutputPixelFormat::Nv12Full,
+        OutputPixelFormat::Nv12,
+        OutputPixelFormat::I420,
+    ] {
         match create_hardware_decoder_session(format_description, Some(candidate), callback_ref_con)
         {
             Ok(session) => return Ok(session),
@@ -513,16 +648,79 @@ fn create_decoder(
     }
 
     Err(format!(
-        "failed to create VideoToolbox hardware AV1 decoder with NV12 or I420 output: {}",
+        "failed to create VideoToolbox hardware video decoder with NV12 or I420 output: {}",
         errors.join("; ")
     ))
 }
 
-fn output_pixel_format(format: OSType) -> Option<OutputPixelFormat> {
+fn hiraku_pixel_format(format: OSType) -> Option<OutputPixelFormat> {
     match format {
+        K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_FULL_RANGE => Some(OutputPixelFormat::Nv12Full),
         K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_VIDEO_RANGE => Some(OutputPixelFormat::Nv12),
         K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_PLANAR => Some(OutputPixelFormat::I420),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod output_format_tests {
+    use super::*;
+
+    #[test]
+    fn full_range_nv12_is_a_supported_hardware_output() {
+        for format in [
+            OutputPixelFormat::Nv12Full,
+            OutputPixelFormat::Nv12,
+            OutputPixelFormat::I420,
+        ] {
+            assert_eq!(hiraku_pixel_format(format.ostype()), Some(format));
+        }
+        assert_eq!(
+            hiraku_pixel_format(u32::from_be_bytes(*b"420f")),
+            Some(OutputPixelFormat::Nv12Full)
+        );
+        assert_eq!(hiraku_pixel_format(0), None);
+    }
+
+    #[test]
+    fn av1_format_description_preserves_signaled_colors_only() {
+        // Two real av1C records: full-range sRGB chapter animation and untagged opening.
+        let chapter = b"\x81\x08\x0c\x00\x0a\x0f\x02\x00\x00\x42\xb5\x53\xfe\xcf\x80\x5f\x02\x02\x1a\x03\x08";
+        let opening = b"\x81\x05\x0d\x00\x0a\x0c\x02\x00\x00\x2d\x6a\x67\xfd\x9e\x01\x7c\x01\x20";
+        let expected = unsafe {
+            [
+                (
+                    kCMFormatDescriptionExtension_ColorPrimaries,
+                    CVColorPrimariesGetStringForIntegerCodePoint(1),
+                ),
+                (
+                    kCMFormatDescriptionExtension_TransferFunction,
+                    kCVImageBufferTransferFunction_sRGB,
+                ),
+                (
+                    kCMFormatDescriptionExtension_YCbCrMatrix,
+                    CVYCbCrMatrixGetStringForIntegerCodePoint(1),
+                ),
+            ]
+        };
+        for (record, height, tagged) in [
+            (chapter.as_slice(), 1440, true),
+            (opening.as_slice(), 720, false),
+        ] {
+            let fmt = create_format_description(
+                1280, height, u32::from_be_bytes(*b"av01"), "av1C", record,
+            )
+            .unwrap();
+            for (key, value) in expected {
+                let actual = unsafe { CMFormatDescriptionGetExtension(fmt, key) };
+                if tagged {
+                    assert!(!actual.is_null() && unsafe { CFEqual(actual, value) } != 0);
+                } else {
+                    assert!(actual.is_null());
+                }
+            }
+            unsafe { cf_release(fmt.cast_const()) };
+        }
     }
 }
 
@@ -642,52 +840,110 @@ fn create_hardware_decoder_session(
     Ok(session)
 }
 
-fn create_av1_format_description(
+/// The av1C record may contain a sequence header as its first config OBU.
+/// A four-byte record without one is legal; leave the driver's defaults alone.
+fn av1_color(description: &[u8]) -> Option<scuffle_av1::seq::ColorConfig> {
+    use scuffle_av1::{ObuHeader, ObuType, seq::SequenceHeaderObu};
+
+    let [0x81, _, _, _, obu @ ..] = description else {
+        return None;
+    };
+    let mut obu = obu;
+    let header = ObuHeader::parse(&mut obu).ok()?;
+    if header.obu_type != ObuType::SequenceHeader {
+        return None;
+    }
+    let mut payload = obu.get(..usize::try_from(header.size?).ok()?)?;
+    Some(SequenceHeaderObu::parse(header, &mut payload).ok()?.color_config)
+}
+
+fn format_extensions(
+    atom: &str,
+    description: &[u8],
+    atoms: CFDictionaryRef,
+) -> Result<CFDictionaryRef, String> {
+    let atoms_entry = (
+        unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms },
+        atoms,
+    );
+    let color = match atom {
+        "av1C" => av1_color(description),
+        _ => None,
+    };
+    let Some(color) = color else {
+        return cf_dictionary(&[atoms_entry]);
+    };
+    // With just the av1C atom, VideoToolbox can return unchanged sRGB samples
+    // labeled BT.709. Supply the CICP fields as CoreMedia input extensions;
+    // range still comes from the actual negotiated output pixel format.
+    let primaries = color.color_primaries.into();
+    let transfer = color.transfer_characteristics.into();
+    let matrix = color.matrix_coefficients.into();
+    unsafe {
+        cf_dictionary(&[
+            atoms_entry,
+            (
+                kCMFormatDescriptionExtension_ColorPrimaries,
+                CVColorPrimariesGetStringForIntegerCodePoint(primaries),
+            ),
+            (
+                kCMFormatDescriptionExtension_TransferFunction,
+                CVTransferFunctionGetStringForIntegerCodePoint(transfer),
+            ),
+            (
+                kCMFormatDescriptionExtension_YCbCrMatrix,
+                CVYCbCrMatrixGetStringForIntegerCodePoint(matrix),
+            ),
+        ])
+    }
+}
+
+fn create_format_description(
     width: u32,
     height: u32,
-    av1c: &[u8],
+    codec_type: OSType,
+    atom: &str,
+    description: &[u8],
 ) -> Result<CMVideoFormatDescriptionRef, String> {
     // Validate before creating CF objects so conversion failures cannot leak those objects.
     let width = i32::try_from(width).map_err(|_| "video width exceeds i32".to_string())?;
     let height = i32::try_from(height).map_err(|_| "video height exceeds i32".to_string())?;
-    let av1c_data = unsafe {
+    let atom_data = unsafe {
         CFDataCreate(
             kCFAllocatorDefault,
-            av1c.as_ptr(),
-            isize::try_from(av1c.len()).map_err(|_| "av1C is too large".to_string())?,
+            description.as_ptr(),
+            isize::try_from(description.len())
+                .map_err(|_| "codec description is too large".to_string())?,
         )
     };
-    if av1c_data.is_null() {
-        return Err("CFDataCreate(av1C) failed".into());
+    if atom_data.is_null() {
+        return Err("CFDataCreate(codec description) failed".into());
     }
 
-    let av1c_key = match cf_string("av1C") {
+    let atom_key = match cf_string(atom) {
         Ok(value) => value,
         Err(error) => {
-            unsafe { cf_release(av1c_data) };
+            unsafe { cf_release(atom_data) };
             return Err(error);
         }
     };
-    let atoms = match cf_dictionary(&[(av1c_key, av1c_data)]) {
+    let atoms = match cf_dictionary(&[(atom_key, atom_data)]) {
         Ok(value) => value,
         Err(error) => {
             unsafe {
-                cf_release(av1c_key);
-                cf_release(av1c_data);
+                cf_release(atom_key);
+                cf_release(atom_data);
             }
             return Err(error);
         }
     };
-    let extensions = match cf_dictionary(&[(
-        unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms },
-        atoms,
-    )]) {
+    let extensions = match format_extensions(atom, description, atoms) {
         Ok(value) => value,
         Err(error) => {
             unsafe {
                 cf_release(atoms);
-                cf_release(av1c_key);
-                cf_release(av1c_data);
+                cf_release(atom_key);
+                cf_release(atom_data);
             }
             return Err(error);
         }
@@ -697,7 +953,7 @@ fn create_av1_format_description(
     let status = unsafe {
         CMVideoFormatDescriptionCreate(
             kCFAllocatorDefault,
-            K_CM_VIDEO_CODEC_TYPE_AV1,
+            codec_type,
             width,
             height,
             extensions,
@@ -708,8 +964,8 @@ fn create_av1_format_description(
     unsafe {
         cf_release(extensions);
         cf_release(atoms);
-        cf_release(av1c_key);
-        cf_release(av1c_data);
+        cf_release(atom_key);
+        cf_release(atom_data);
     }
 
     check_status(status, "CMVideoFormatDescriptionCreate")?;
@@ -797,15 +1053,25 @@ fn cf_string(value: &str) -> Result<CFStringRef, String> {
         .ok_or_else(|| format!("CFStringCreateWithCString failed for {value:?}"))
 }
 
-fn cf_dictionary(entries: &[(CFTypeRef, CFTypeRef)]) -> Result<CFDictionaryRef, String> {
-    let keys = entries.iter().map(|(key, _)| *key).collect::<Vec<_>>();
-    let values = entries.iter().map(|(_, value)| *value).collect::<Vec<_>>();
+/// CoreVideo returns null for unspecified or unsupported CICP code points.
+/// Omit those optional entries rather than replacing them with guesses.
+fn cf_dictionary<const N: usize>(entries: &[(CFTypeRef, CFTypeRef); N]) -> Result<CFDictionaryRef, String> {
+    let mut keys = [ptr::null(); N];
+    let mut values = [ptr::null(); N];
+    let mut count = 0;
+    for &(key, value) in entries {
+        if !value.is_null() {
+            keys[count] = key;
+            values[count] = value;
+            count += 1;
+        }
+    }
     let dictionary = unsafe {
         CFDictionaryCreate(
             kCFAllocatorDefault,
             keys.as_ptr(),
             values.as_ptr(),
-            isize::try_from(entries.len()).map_err(|_| "CFDictionary is too large".to_string())?,
+            count as CFIndex,
             &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks,
         )
@@ -908,8 +1174,8 @@ const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
 const K_CM_TIME_FLAGS_VALID: u32 = 1;
 const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 
-const K_CM_VIDEO_CODEC_TYPE_AV1: OSType = u32::from_be_bytes(*b"av01");
 const K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_VIDEO_RANGE: OSType = u32::from_be_bytes(*b"420v");
+const K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_BIPLANAR_FULL_RANGE: OSType = u32::from_be_bytes(*b"420f");
 const K_CV_PIXEL_FORMAT_TYPE_420YPCBCR8_PLANAR: OSType = u32::from_be_bytes(*b"y420");
 
 #[repr(C)]
@@ -1018,7 +1284,29 @@ unsafe extern "C" {
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
     static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
+    static kCMFormatDescriptionExtension_ColorPrimaries: CFStringRef;
+    static kCMFormatDescriptionExtension_TransferFunction: CFStringRef;
+    static kCMFormatDescriptionExtension_YCbCrMatrix: CFStringRef;
+    #[cfg(test)]
+    fn CMFormatDescriptionGetExtension(description: CMVideoFormatDescriptionRef, key: CFStringRef) -> CFTypeRef;
 
+    fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        allocator: CFAllocatorRef,
+        count: usize,
+        pointers: *const *const u8,
+        sizes: *const usize,
+        length_size: i32,
+        out: *mut CMVideoFormatDescriptionRef,
+    ) -> OSStatus;
+    fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: CFAllocatorRef,
+        count: usize,
+        pointers: *const *const u8,
+        sizes: *const usize,
+        length_size: i32,
+        extensions: CFDictionaryRef,
+        out: *mut CMVideoFormatDescriptionRef,
+    ) -> OSStatus;
     fn CMVideoFormatDescriptionCreate(
         allocator: CFAllocatorRef,
         codec_type: OSType,
@@ -1060,8 +1348,13 @@ unsafe extern "C" {
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
     static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+    fn CVColorPrimariesGetStringForIntegerCodePoint(code: i32) -> CFStringRef;
+    fn CVTransferFunctionGetStringForIntegerCodePoint(code: i32) -> CFStringRef;
+    fn CVYCbCrMatrixGetStringForIntegerCodePoint(code: i32) -> CFStringRef;
 
     static kCVImageBufferYCbCrMatrixKey: CFStringRef;
+    static kCVImageBufferColorPrimariesKey: CFStringRef;
+    static kCVImageBufferColorPrimaries_ITU_R_2020: CFStringRef;
     static kCVImageBufferYCbCrMatrix_ITU_R_601_4: CFStringRef;
     static kCVImageBufferYCbCrMatrix_ITU_R_2020: CFStringRef;
     static kCVImageBufferYCbCrMatrix_SMPTE_240M_1995: CFStringRef;

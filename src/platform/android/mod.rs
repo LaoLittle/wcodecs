@@ -1,5 +1,9 @@
+//! NDK MediaCodec byte-buffer decoding. Driver buffers are released on the
+//! worker thread after copying; neither JNI nor a rendering surface is needed.
 use super::frame::{Plane, planar_frame};
+mod color;
 use crate::*;
+pub(super) use MediaCodecDecoder as VideoDecoder;
 use ndk::media::{
     media_codec::{
         DequeuedInputBufferResult as Input, DequeuedOutputBufferInfoResult as Output, MediaCodec,
@@ -13,8 +17,10 @@ use std::{
 };
 
 pub(super) struct MediaCodecDecoder {
+    nal: Option<super::nal::NalInput>,
     codec: MediaCodec,
     origin: Option<i64>,
+    codec_name: String,
 }
 fn error(value: impl std::fmt::Display) -> CodecError {
     CodecError::Operation(format!("MediaCodec: {value}"))
@@ -35,10 +41,42 @@ impl Drop for MediaCodecDecoder {
 }
 impl MediaCodecDecoder {
     pub fn new(config: &VideoDecoderConfig) -> Result<Self, CodecError> {
-        let codec = MediaCodec::from_decoder_type("video/av01")
-            .ok_or_else(|| error("no AV1 MediaCodec decoder"))?;
+        let nal = super::nal::NalInput::new(config)?;
+        if nal
+            .as_ref()
+            .and_then(|n| n.bit_depth)
+            .or(config.codec.bit_depth())
+            .is_some_and(|depth| depth > 8)
+        {
+            return Err(CodecError::Unsupported(
+                "MediaCodec bridge currently negotiates 8-bit output only".into(),
+            ));
+        }
+        let mime = match Some(config.codec.family()) {
+            Some("avc1" | "avc3") => "video/avc",
+            Some("hvc1" | "hev1") => "video/hevc",
+            Some("av01") => "video/av01",
+            Some("vp09") => {
+                super::vp9::configuration(config)?;
+                "video/x-vnd.on2.vp9"
+            }
+            Some("vp8") if config.codec == crate::Codec::Vp8 && config.description.is_none() => {
+                "video/x-vnd.on2.vp8"
+            }
+            _ => return Err(CodecError::Unsupported(config.codec.to_string())),
+        };
+        let codec = MediaCodec::from_decoder_type(mime)
+            .ok_or_else(|| error(format!("no MediaCodec decoder for {mime}")))?;
+        // Do not silently introduce Android's VP8/VP9 software decoders into
+        // the hardware adapter. Hiraku's software adapter remains AV1-only.
+        let name = codec.name().map_err(error)?;
+        if name.starts_with("c2.android.") || name.starts_with("OMX.google.") {
+            return Err(CodecError::Unsupported(format!(
+                "{name} is a software decoder"
+            )));
+        }
         let mut format = MediaFormat::new();
-        format.set_str("mime", "video/av01");
+        format.set_str("mime", mime);
         format.set_i32("width", i32::try_from(config.coded_width).map_err(error)?);
         format.set_i32("height", i32::try_from(config.coded_height).map_err(error)?);
         // Explicit linear I420. Never reinterpret flexible/tiled vendor formats.
@@ -46,7 +84,9 @@ impl MediaCodecDecoder {
         if config.optimize_for_latency {
             format.set_i32("low-latency", 1);
         }
-        if let Some(description) = &config.description {
+        // NAL parameter sets are prepended to key access units below. Passing
+        // avcC/hvcC as csd-0 would incorrectly treat a record as Annex B.
+        if let Some(description) = config.description.as_ref().filter(|_| nal.is_none()) {
             format.set_buffer("csd-0", description);
         }
         codec
@@ -54,8 +94,10 @@ impl MediaCodecDecoder {
             .map_err(error)?;
         codec.start().map_err(error)?;
         Ok(Self {
+            nal,
             codec,
             origin: None,
+            codec_name: config.codec.to_string(),
         })
     }
     pub fn decode(
@@ -70,7 +112,11 @@ impl MediaCodecDecoder {
             .and_then(|v| u64::try_from(v).ok())
             .ok_or_else(|| error("timestamp is outside the configured MediaCodec timeline"))?;
         let mut frames = Vec::new();
-        self.submit(&chunk.data, timestamp, 0, cancelled, &mut frames)?;
+        let bytes = match &self.nal {
+            Some(nal) => nal.annex_b(&chunk.data, chunk.kind == ChunkType::Key)?,
+            None => std::borrow::Cow::Borrowed(chunk.data.as_ref()),
+        };
+        self.submit(&bytes, timestamp, 0, cancelled, &mut frames)?;
         self.drain(false, cancelled, &mut frames)?;
         Ok(frames)
     }
@@ -160,7 +206,8 @@ impl MediaCodecDecoder {
                                 .presentation_time_us()
                                 .checked_add(self.origin.unwrap_or(0))
                                 .ok_or_else(|| error("timestamp overflow"))?;
-                            copy_output(bytes, &buffer.format(), timestamp).map(Some)
+                            copy_output(bytes, &buffer.format(), timestamp, &self.codec_name)
+                                .map(Some)
                         })()
                     } else {
                         Ok(None)
@@ -189,6 +236,7 @@ fn copy_output(
     bytes: &[u8],
     format: &MediaFormat,
     timestamp: i64,
+    codec: &str,
 ) -> Result<VideoFrame, CodecError> {
     let positive = |key: &str| -> Result<usize, CodecError> {
         format
@@ -260,21 +308,13 @@ fn copy_output(
             .get(offset..)
             .ok_or_else(|| error("plane outside output buffer"))
     };
-    let (kr, kb) = match format.i32("color-standard").unwrap_or(1) {
-        1 => (0.2126, 0.0722),
-        2 | 4 => (0.299, 0.114),
-        6 => (0.2627, 0.0593),
-        _ => return Err(error("unsupported color standard")),
-    };
-    let transfer = match format.i32("color-transfer").unwrap_or(3) {
-        1 => TransferFunction::Linear,
-        3 => TransferFunction::Bt1886,
-        _ => {
-            return Err(error(
-                "unsupported transfer function (HDR is not supported)",
-            ));
-        }
-    };
+
+    let (transform, transfer) = color::resolve(
+        format.i32("color-standard"),
+        format.i32("color-transfer"),
+        format.i32("color-range"),
+        codec,
+    )?;
     planar_frame(
         timestamp,
         w as u32,
@@ -296,7 +336,7 @@ fn copy_output(
                 pixel_stride: if nv12 { 2 } else { 1 },
             },
         ],
-        YuvColorTransform::from_luma_coefficients(kr, kb, format.i32("color-range") != Some(1)),
+        transform,
         transfer,
     )
 }

@@ -1,3 +1,4 @@
+//! Pure validation helpers, also tested on hosts without libva.
 use crate::CodecError;
 
 pub(super) fn configuration_obus(description: Option<&[u8]>) -> Result<Vec<u8>, CodecError> {
